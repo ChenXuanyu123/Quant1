@@ -1,14 +1,17 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""用AkShare核对600519同期分红配送与三种复权行情，原CSV只读。
+"""用AkShare分红配送和腾讯三种行情核对600519同期复权，原CSV只读。
 
 python scripts/check_adjustment_600519.py --self-test
 python scripts/check_adjustment_600519.py
 已有报告/源快照默认不覆盖；明确重跑可添加 --overwrite。
 范围以CSV最小/最大日期为准，额外请求开始日前30个自然日仅用于事件前价。
 分红配送按除权除息日筛选，不按报告期筛选，不把预案等同已实施事件。
-四次串行接口调用，每次独立子进程限时120秒，无应用层自动重试。
+最多四次串行AkShare函数调用，每次独立子进程限时120秒，无应用层自动重试。
+腾讯函数内部可能有起始日探测和分段HTTP请求，不等于仅四次HTTP请求。
+腾讯同源调用失败后停止剩余行情调用，标为未请求，不换源不重试。
 沿用启动进程代理，不保存凭据，不安装包、不修改原CSV。
+本机腾讯600519接口volume输出为股；保留源返回并除以100转为手后比较。
 源站实际响应保存为报告旁的JSON快照，供后续独立核验。
 退出0=取数/对齐核查完成且无阻塞；1=取数失败/差异/证据不足；2=报告已存在。
 已实施分红本身不是坏数据，但不复权跨除息收益不等于总回报。
@@ -37,7 +40,11 @@ MODES = [('raw', '不复权', ''), ('qfq', '前复权', 'qfq'), ('hfq', '后复�
 EVENT_COLS = ['报告期', '预案公告日', '股权登记日', '除权除息日', '方案进度', '现金分红-现金分红比例', '现金分红-现金分红比例描述', '送转股份-送转总比例', '送转股份-送股比例', '送转股份-转股比例', '最新公告日期']
 DOC_EVENT = 'https://akshare.akfamily.xyz/data/stock/stock_issue.html'
 DOC_PRICE = 'https://akshare.akfamily.xyz/data/stock/stock_quote.html'
-PRICE_TOL = 0.011  # 允许源站两位小数显示造成的至多一分钱差异
+PRICE_TOL = 0.011  # 比较容差；跨来源差异仍逐条保留，不修改本地数据
+TX_SOURCE = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get'
+EVENT_SOURCE = 'https://datacenter-web.eastmoney.com/api/data/v1/get'
+TX_UNIT_SOURCE = '本机AkShare stock_zh_a_hist_tx源码：600519的volume输出为股'
+LOCAL_VOLUME_UNIT = '手'
 
 
 def now():
@@ -52,7 +59,7 @@ def safe_error(text):
     return re.sub(r'(?i)(https?://)[^\s/@]+:[^\s/@]+@', r'\1[凭据已脱敏]@', text).replace('\n',' ')[:1600]
 
 
-def validate_prices(frame, start, end, chinese=False):
+def validate_prices(frame, start, end, chinese=False, integer_volume=True):
     import pandas as pd
     if frame.empty:
         raise ValueError('行情为空，不能作为有效取数')
@@ -77,12 +84,24 @@ def validate_prices(frame, start, end, chinese=False):
             raise ValueError(col + '有缺失或非有限数值')
     if (frame[COLS[1:5]] <= 0).any().any():
         raise ValueError('价格非正，需明确处理后再使用')
-    if ((frame['volume'] < 0) | (frame['volume'] % 1 != 0)).any():
-        raise ValueError('成交量不是非负整数')
+    if (frame['volume'] < 0).any() or (integer_volume and (frame['volume'] % 1 != 0).any()):
+        raise ValueError('成交量不是有限非负数，或源单位要求的整数')
     if not ((frame['low'] <= frame['open']) & (frame['open'] <= frame['high']) & (frame['low'] <= frame['close']) & (frame['close'] <= frame['high'])).all():
         raise ValueError('OHLC关系异常')
     frame['date'] = days.dt.strftime('%Y-%m-%d')
     return frame
+
+
+def normalize_tx_prices(frame, start, end):
+    """只调整六列顺序和成交量单位；不改价格、不静默修复异常。"""
+    if any(c not in frame for c in COLS):
+        raise ValueError('腾讯行情缺少六列字段')
+    source = validate_prices(frame[COLS].copy(), start, end)
+    normalized = source.copy()
+    normalized['volume'] = normalized['volume'] / 100
+    # 腾讯返回股，项目比较手；保留不足整手，不能错误判成坏行情。
+    normalized = validate_prices(normalized, start, end, integer_volume=False)
+    return source, normalized
 
 
 def events_in_range(records, start, end):
@@ -124,13 +143,19 @@ def worker(conn, kind, request_start, end):
                 frame[col] = parsed.dt.strftime('%Y-%m-%d')
             data = json.loads(frame[EVENT_COLS].to_json(orient='records', force_ascii=False))
             api = 'stock_fhps_detail_em(symbol=600519)'
+            meta = {'provider':'东方财富分红配送', 'source_url':EVENT_SOURCE}
         else:
             adjust = dict((k,a) for k,_,a in MODES)[kind]
-            frame = ak.stock_zh_a_hist(symbol='600519', period='daily', start_date=request_start.replace('-',''), end_date=end.replace('-',''), adjust=adjust)
-            frame = validate_prices(frame, request_start, end, chinese=True)
+            frame = ak.stock_zh_a_hist_tx(symbol='sh600519', start_date=request_start.replace('-',''), end_date=end.replace('-',''), adjust=adjust)
+            original, frame = normalize_tx_prices(frame, request_start, end)
             data = json.loads(frame.to_json(orient='records', force_ascii=False))
-            api = f'stock_zh_a_hist(symbol=600519, period=daily, start_date={request_start}, end_date={end}, adjust={adjust!r})'
-        conn.send({'ok':True, 'data':data, 'api':api, 'version':ak.__version__, 'retrieved_at':now()})
+            api = f'stock_zh_a_hist_tx(symbol=sh600519, start_date={request_start}, end_date={end}, adjust={adjust!r})'
+            meta = {'provider':'腾讯证券', 'source_url':TX_SOURCE,
+                    'source_volume_unit':'股', 'normalized_volume_unit':'手',
+                    'volume_conversion':'normalized_volume = source_volume / 100',
+                    'volume_unit_basis':TX_UNIT_SOURCE,
+                    'source_records':json.loads(original.to_json(orient='records', force_ascii=False))}
+        conn.send({'ok':True, 'data':data, 'api':api, 'version':ak.__version__, 'retrieved_at':now(), **meta})
     except Exception as exc:
         conn.send({'ok':False, 'error':safe_error(type(exc).__name__ + ': ' + str(exc)), 'retrieved_at':now()})
     finally:
@@ -158,6 +183,26 @@ def fetch(kind, request_start, end, timeout):
         recv.close()
 
 
+def collect_responses(request_start, end, timeout, fetcher=fetch):
+    responses = {}
+    stop_reason = None
+    for i,(key,label) in enumerate([('events','分红配送详情')]+[(k,l) for k,l,_ in MODES],1):
+        if key != 'events' and stop_reason:
+            responses[key] = {'ok':False, 'skipped':True, 'error':stop_reason,
+                              'retrieved_at':None}
+            print(f'[进度 {i}/4] {label}：未请求（腾讯同源请求已失败）',flush=True)
+            continue
+        print(f'[进度 {i}/4] {label}',flush=True)
+        t = time.monotonic()
+        responses[key] = fetcher(key, request_start, end, timeout)
+        print(f'[返回] {label}：{"成功" if responses[key]["ok"] else "失败"}，{time.monotonic()-t:.1f}秒',flush=True)
+        if not responses[key]['ok']:
+            print('[原因] '+responses[key]['error'],flush=True)
+            if key != 'events':
+                stop_reason = label+'取数失败；停止本轮后续腾讯行情请求，不自动重试'
+    return responses
+
+
 def compare_local(local, raw):
     """独立逐日逐字段比对；不把不同日期合并到相邻日。"""
     lmap, rmap = {r['date']:r for r in local}, {r['date']:r for r in raw}
@@ -174,7 +219,7 @@ def compare_local(local, raw):
 
 def event_window(records, event_day):
     before = [r for r in records if r['date'] < event_day]
-    after = [r for r in records if r['date'] >= event_day]
+    after = [r for r in records if r['date'] == event_day]
     return (before[-1] if before else None, after[0] if after else None)
 
 
@@ -199,7 +244,7 @@ def build_report(local, responses, start, end, request_start, before_hash, after
     for key,label,_ in MODES:
         r = responses[key]
         if not r['ok']:
-            problems.append(label + '行情取数失败')
+            problems.append(label + ('行情未请求（先前腾讯同源调用失败）' if r.get('skipped') else '行情取数失败'))
             continue
         records = [row for row in r['data'] if start <= row['date'] <= end]
         maps[key] = {row['date']:row for row in records}
@@ -232,12 +277,17 @@ def build_report(local, responses, start, end, request_start, before_hash, after
              f'- 执行状态：**{"完成" if completed else "核查未完成/存在待处理差异"}**。',
              f'- 同期已实施事件：**{event_status}**。',f'- 同期：**{start} 至 {end}**；本地CSV {len(local)}条。',
              f'- 运行时间：{now()}。','- 原始CSV只读；本次不生成/覆盖复权CSV，不计算策略收益。',
-             f'- 行情请求额外从{request_start}开始，仅供同期首个事件的前价定位；同期比较仍严格使用CSV区间。','',
+             f'- 行情请求额外从{request_start}开始，仅供同期首个事件的前价定位；同期比较仍严格使用CSV区间。',
+             '- 三种行情统一使用腾讯证券 `stock_zh_a_hist_tx(symbol=sh600519)`；不回退到东方财富或其他源。',
+             '- 分红配送仍使用东方财富 `stock_fhps_detail_em`；报告中的本地CSV为既有东方财富不复权数据。',
+             '- 腾讯600519的本机接口输出成交量单位为股；成功返回时将源六列保留在快照source_records中，除以100统一为手后与本地CSV比较。本次是否取得行情以状态表为准；转换后允许小数手，不取整、不改原CSV。',
+             '- 最多4次AkShare函数调用，内部可能有起始日探测、分段HTTP请求；腾讯同源失败后停止剩余行情调用，不自动重试。','',
              '## 取数与核查范围','', '| 数据 | 接口状态 | 返回条数 | 取数时间 |','| --- | --- | --- | --- |']
     api_notes = []
     for key,label in [('events','分红配送详情')]+[(k,l) for k,l,_ in MODES]:
         r = responses[key]
-        lines.append(f'| {label} | {"成功" if r["ok"] else "失败："+cell(r["error"])} | {len(r["data"]) if r["ok"] else "未知"} | {r["retrieved_at"]} |')
+        status = '成功' if r['ok'] else ('未请求：'+cell(r['error']).removeprefix('未请求：') if r.get('skipped') else '失败：'+cell(r['error']))
+        lines.append(f'| {label} | {status} | {len(r["data"]) if r["ok"] else "未知"} | {r.get("retrieved_at") or "未请求"} |')
         if r['ok']:
             api_notes.append(f'- {label}：AkShare {r["version"]}；`{r["api"]}`。')
     lines.extend([''] + api_notes)
@@ -272,6 +322,14 @@ def build_report(local, responses, start, end, request_start, before_hash, after
                 lines.append('| '+' | '.join([label,tag]+price_cells(row))+' |')
             if a and b:
                 change_notes.append(f'- {label}：后开/前收变动 {(b["open"]/a["close"]-1)*100:.4f}%；后收/前收变动 {(b["close"]/a["close"]-1)*100:.4f}%。仅为该口径价格变化，不是含税费的持仓总回报。')
+        if responses['raw']['ok']:
+            a,b = event_window(responses['raw']['data'],day)
+            for key,label,_ in MODES[1:]:
+                if not responses[key]['ok'] or not a or not b or b['date'] != day:
+                    continue
+                x,y = event_window(responses[key]['data'],day)
+                if x and y and x['date']==a['date'] and y['date']==b['date']:
+                    change_notes.append(f'- {label}收盘减不复权收盘：前 {x["close"]-a["close"]:.4f}元；后 {y["close"]-b["close"]:.4f}元。仅记录实际价格差，不反推分红或源站算法。')
         a,b = event_window(local,day)
         for tag,row in [('前',a),('后',b)]:
             lines.append('| '+' | '.join(['本地CSV',tag]+price_cells(row))+' |')
@@ -286,7 +344,7 @@ def build_report(local, responses, start, end, request_start, before_hash, after
         else:
             m,e = sorted(local_days-set(maps[key])),sorted(set(maps[key])-local_days)
             lines.append(f'| {label} | {len(maps[key])} | {"、".join(m) if m else "未发现"} | {"、".join(e) if e else "未发现"} |')
-    lines.append(f'\n本地与在线不复权比较：价格绝对容差{PRICE_TOL}元（至多一分钱），成交量容差0；不按日期相邻替代、不四舍五入原数据。')
+    lines.append(f'\n本地CSV与腾讯不复权比较：价格绝对容差{PRICE_TOL}元，成交量已统一为手、容差0；不按相邻日期替代、不四舍五入原数据。跨来源差异照实记录，不自动认定任何一方错误。')
     lines.append(f'- 字段差异：{len(diffs) if "raw" in maps else "未知"}项。')
     if diffs:
         lines.extend(['','| 日期 | 字段 | 本地值 | 在线不复权值 | 在线减本地 |','| --- | --- | --- | --- | --- |'])
@@ -321,12 +379,14 @@ def build_report(local, responses, start, end, request_start, before_hash, after
     lines.extend(['- 学习跨日均线、MACD等时，应先明确采用同一份冻结复权价格序列；保留不复权CSV用于原始记录，不混合三种价格。',
                   '- 前复权历史价格可能随后续分红变化；本次按取数时点冻结，不声称历史当时可知。',
                   '- 复权行情仍不直接代替成交价或完整收益核算；回测需另处理分红现金、送转持股、税费和成交规则。',
-                  '- 当前仅核查来源一致性和事件邻近价格，不独立重建东财复权算法、不保证全公司行动已覆盖。','',
+                  '- 当前仅核查跨源一致性和事件邻近价格，不独立重建腾讯复权算法、不保证全公司行动已覆盖。','',
                   '## 证据与原始数据保护','',f'- 检查前CSV SHA-256：`{before_hash}`。',f'- 检查后CSV SHA-256：`{after_hash}`。',
                   f'- 原CSV：{"一致，未修改" if before_hash == after_hash else "发生变化"}。',
-                  '- 原始响应快照：`reports/data-quality/600519_adjustment_sources.json`；包含本次分红字段、成功取得的行情及失败状态，不含代理配置。',
+                  '- 原始响应快照：`reports/data-quality/600519_adjustment_sources.json`；保留分红、本地CSV、各口径成功返回或失败/未请求状态；仅成功时包含在线行情，不含代理配置。',
                   f'- 快照SHA-256：`{snapshot_hash}`。','- 脚本只继承进程代理，不保存认证信息、不连接真实券商、不自动下单。','',
-                  '## 接口文档','',f'- 分红配送：{DOC_EVENT}',f'- 历史行情：{DOC_PRICE}',''])
+                  '## 接口文档','',f'- 分红配送：{DOC_EVENT}',f'- 腾讯历史行情（stock_zh_a_hist_tx）：{DOC_PRICE}',
+                  f'- 分红配送实际请求服务：{EVENT_SOURCE}', f'- 腾讯K线实际请求服务：{TX_SOURCE}',
+                  '- 成交量单位依据：本机已安装AkShare的stock_zh_a_hist_tx源码；输出volume统一为股。',''])
     return '\n'.join(lines),completed,events,problems
 
 
@@ -342,7 +402,7 @@ class OfflineTests(unittest.TestCase):
     def test_window_no_future_backfill(self):
         a,b = event_window([{'date':'2020-01-02'},{'date':'2020-01-06'}],'2020-01-03')
         self.assertEqual(a['date'],'2020-01-02')
-        self.assertEqual(b['date'],'2020-01-06')
+        self.assertIsNone(b)
     def test_compare_tolerance(self):
         a = {'date':'2020-01-02','open':10,'high':12,'low':9,'close':11,'volume':100}
         self.assertFalse(compare_local([a],[dict(a,close=11.01)])[2])
@@ -351,6 +411,33 @@ class OfflineTests(unittest.TestCase):
         import pandas as pd
         with self.assertRaises(ValueError):
             validate_prices(pd.DataFrame(columns=COLS),'2020-01-01','2020-01-03')
+    def test_tx_volume_normalization_and_column_order(self):
+        import pandas as pd
+        source, normalized = normalize_tx_prices(pd.DataFrame([{'date':'2020-01-02','open':10,'close':11,'high':12,'low':9,'volume':101,'amount':1000}]),'2020-01-02','2020-01-02')
+        self.assertEqual(list(normalized),COLS)
+        self.assertEqual(source.iloc[0]['volume'],101)
+        self.assertEqual(normalized.iloc[0]['volume'],1.01)
+        self.assertEqual(normalized.iloc[0]['close'],11)
+    def test_tx_failure_stops_remaining_requests(self):
+        calls=[]
+        def fake(kind,*args):
+            calls.append(kind)
+            return {'ok':kind=='events','data':[],'error':'offline network failure','retrieved_at':'test'}
+        with __import__('contextlib').redirect_stdout(io.StringIO()):
+            result=collect_responses('2020-01-01','2020-01-03',10,fetcher=fake)
+        self.assertEqual(calls,['events','raw'])
+        self.assertTrue(result['qfq']['skipped'])
+        self.assertTrue(result['hfq']['skipped'])
+        self.assertIsNone(result['hfq']['retrieved_at'])
+    def test_no_event_success_is_not_failure(self):
+        local=[{'date':'2020-01-02','open':10,'high':12,'low':9,'close':11,'volume':100}]
+        event={'ok':True,'data':[],'version':'test','api':'offline','retrieved_at':'test'}
+        price=dict(event,data=local)
+        text,done,events,problems=build_report(local,{'events':event,'raw':price,'qfq':price,'hfq':price},'2020-01-02','2020-01-02','2019-12-03','x','x','y')
+        self.assertTrue(done)
+        self.assertIn('同期已实施事件：**未发现**',text)
+    def test_auth_url_redaction(self):
+        self.assertNotIn('demo:secret@',safe_error('https://demo:secret@proxy.invalid failure'))
     def test_failure_not_no_events(self):
         r = {'ok':False,'error':'人工离线测试','retrieved_at':'test'}
         local = [{'date':'2020-01-02','open':10,'high':12,'low':9,'close':11,'volume':100}]
@@ -384,19 +471,16 @@ def main():
         frame = validate_prices(frame,start,end)
         local = json.loads(frame.to_json(orient='records'))
         request_start = (date.fromisoformat(start)-timedelta(days=30)).isoformat()
-        print(f'[范围] {start}至{end}，{len(local)}条CSV；共4次接口调用，不逐日请求。',flush=True)
-        responses = {}
-        for i,(key,label) in enumerate([('events','分红配送详情')]+[(k,l) for k,l,_ in MODES],1):
-            print(f'[进度 {i}/4] {label}',flush=True)
-            t = time.monotonic()
-            responses[key] = fetch(key,request_start,end,args.timeout)
-            print(f'[返回] {label}：{"成功" if responses[key]["ok"] else "失败"}，{time.monotonic()-t:.1f}秒',flush=True)
-            if not responses[key]['ok']:
-                print('[原因] '+responses[key]['error'],flush=True)
+        print(f'[范围] {start}至{end}，{len(local)}条CSV；最多4次AkShare函数调用，腾讯三种行情，不逐日请求。',flush=True)
+        responses = collect_responses(request_start, end, args.timeout)
         after = hashlib.sha256(SOURCE.read_bytes()).hexdigest()
-        snapshot = {'schema_version':1,'symbol':'600519','range':[start,end],'request_range':[request_start,end],
+        snapshot = {'schema_version':2,'symbol':'600519','range':[start,end],'request_range':[request_start,end],
                     'run_at':now(),'csv_sha256':before,'csv_local_records':local,'responses':responses,
-                    'price_absolute_tolerance':PRICE_TOL,'volume_tolerance':0,'source_docs':[DOC_EVENT,DOC_PRICE]}
+                    'price_provider':'腾讯证券','event_provider':'东方财富分红配送',
+                    'source_volume_unit':'股','comparison_volume_unit':'手','volume_conversion':'divide_by_100',
+                    'price_absolute_tolerance':PRICE_TOL,'volume_tolerance':0,
+                    'script_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                    'source_docs':[DOC_EVENT,DOC_PRICE]}
         snap_bytes = (json.dumps(snapshot,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode('utf-8')
         snap_hash = hashlib.sha256(snap_bytes).hexdigest()
         text,done,events,problems = build_report(local,responses,start,end,request_start,before,after,snap_hash)
